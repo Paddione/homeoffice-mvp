@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compose-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate docker-compose syntax
+        run: docker compose config --quiet
+
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shellcheck
+        run: sudo apt-get install -y shellcheck
+      - name: Lint shell scripts
+        run: find . -name "*.sh" -type f | xargs shellcheck --severity=warning
+
+  secrets-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: GitLeaks scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  semgrep:
+    runs-on: ubuntu-latest
+    container:
+      image: semgrep/semgrep
+    if: github.actor != 'dependabot[bot]'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Semgrep SAST scan
+        run: semgrep scan --config auto --error --json-output=semgrep-results.json || true
+      - name: Upload SAST results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: semgrep-results
+          path: semgrep-results.json
+          retention-days: 30
+
+  trivy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Trivy config scan (compose + IaC)
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: "config"
+          scan-ref: "."
+          severity: "CRITICAL,HIGH"
+          exit-code: "0"
+          format: "table"
+      - name: Trivy filesystem scan (secrets + vulns)
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          scanners: "vuln,secret"
+          severity: "CRITICAL,HIGH"
+          exit-code: "0"
+          format: "sarif"
+          output: "trivy-results.sarif"
+      - name: Upload Trivy SARIF
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: "trivy-results.sarif"
+
+  ci-status:
+    if: always()
+    needs: [compose-validate, shellcheck, secrets-scan, semgrep, trivy]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check pipeline status
+        env:
+          COMPOSE_RESULT: ${{ needs.compose-validate.result }}
+          SHELL_RESULT: ${{ needs.shellcheck.result }}
+          SECRETS_RESULT: ${{ needs.secrets-scan.result }}
+          SEMGREP_RESULT: ${{ needs.semgrep.result }}
+          TRIVY_RESULT: ${{ needs.trivy.result }}
+        run: |
+          echo "Pipeline results:"
+          echo "  compose-validate: $COMPOSE_RESULT"
+          echo "  shellcheck:       $SHELL_RESULT"
+          echo "  secrets-scan:     $SECRETS_RESULT"
+          echo "  semgrep:          $SEMGREP_RESULT"
+          echo "  trivy:            $TRIVY_RESULT"
+          for result in "$COMPOSE_RESULT" "$SHELL_RESULT" "$SECRETS_RESULT" "$SEMGREP_RESULT" "$TRIVY_RESULT"; do
+            if [[ "$result" == "failure" ]]; then
+              echo "::error::One or more CI jobs failed"
+              exit 1
+            fi
+          done
+          echo "All CI checks passed."
